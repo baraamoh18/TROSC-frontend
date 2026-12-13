@@ -19,6 +19,10 @@ const FACULTY = "Faculty of Computers and Information, Suez Canal University";
 const DEFAULT_DESCRIPTION =
   "Student-led tech team at the Faculty of Computers and Information, Suez Canal University. Learning tracks with live sessions, weekly tasks and reviewed work.";
 const API_TIMEOUT_MS = 4000;
+// The API sleeps when idle and takes a while to wake. Pages can't keep a
+// visitor waiting, but a crawler fetching the sitemap can wait longer.
+// Keep this under the function's maxDuration in vercel.json.
+const SITEMAP_API_TIMEOUT_MS = 25000;
 
 // ── API ───────────────────────────────────────────────────────
 
@@ -85,16 +89,20 @@ export class NotFound extends Error {}
 
 export type Fetcher = (path: string) => Promise<unknown>;
 
-/** GET an API path; NotFound on 404 (and on 400/403, which bad or hidden ids give). */
-export const apiFetch: Fetcher = async (path) => {
-  const res = await fetch(`${API}${path}`, {
-    headers: { Accept: "application/json" },
-    signal: AbortSignal.timeout(API_TIMEOUT_MS),
-  });
-  if (res.status === 404 || res.status === 400 || res.status === 403) throw new NotFound(path);
-  if (!res.ok) throw new Error(`API ${res.status} for ${path}`);
-  return ((await res.json()) as { data: unknown }).data;
-};
+/** A fetcher that GETs an API path; NotFound on 404 (and on 400/403, which bad or hidden ids give). */
+export const apiFetcher =
+  (timeoutMs: number): Fetcher =>
+  async (path) => {
+    const res = await fetch(`${API}${path}`, {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (res.status === 404 || res.status === 400 || res.status === 403) throw new NotFound(path);
+    if (!res.ok) throw new Error(`API ${res.status} for ${path}`);
+    return ((await res.json()) as { data: unknown }).data;
+  };
+
+export const apiFetch = apiFetcher(API_TIMEOUT_MS);
 
 const list = async <T,>(get: Fetcher, path: string, key: string) =>
   (((await get(path)) as Record<string, T[]>)[key] ?? []) as T[];
@@ -452,12 +460,26 @@ export function renderHtml(template: string, page: Page, path: string): string {
 
 // ── Sitemap ───────────────────────────────────────────────────
 
-export async function buildSitemap(get: Fetcher = apiFetch): Promise<string> {
-  const [tracks, courses, events] = await Promise.all([
+/**
+ * The sitemap. If the API fails or is too slow, its lists are left out and
+ * `complete` is false: the public pages that don't need the API are still
+ * listed, so crawlers get a valid sitemap instead of an error.
+ */
+export async function buildSitemap(
+  get: Fetcher = apiFetcher(SITEMAP_API_TIMEOUT_MS),
+): Promise<{ xml: string; complete: boolean }> {
+  const results = await Promise.allSettled([
     list<Track>(get, "/tracks?published=true&limit=100", "tracks"),
     list<Course>(get, "/courses?published=true&limit=100", "courses"),
     list<EventItem>(get, "/events?limit=100&sort=-date", "events"),
   ]);
+  const failed = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+  for (const f of failed) console.error("sitemap", f.reason);
+  const [tracks, courses, events] = results.map((r) => (r.status === "fulfilled" ? r.value : [])) as [
+    Track[],
+    Course[],
+    EventItem[],
+  ];
   const day = (iso?: string) => (iso ? iso.slice(0, 10) : undefined);
   const urls: { loc: string; lastmod?: string }[] = [
     { loc: "/" },
@@ -469,7 +491,7 @@ export async function buildSitemap(get: Fetcher = apiFetch): Promise<string> {
     { loc: "/privacy" },
     { loc: "/terms" },
   ];
-  return [
+  const xml = [
     `<?xml version="1.0" encoding="UTF-8"?>`,
     `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">`,
     ...urls.map(
@@ -478,6 +500,7 @@ export async function buildSitemap(get: Fetcher = apiFetch): Promise<string> {
     `</urlset>`,
     "",
   ].join("\n");
+  return { xml, complete: failed.length === 0 };
 }
 
 // ── Handler ───────────────────────────────────────────────────
@@ -502,15 +525,12 @@ export async function GET(request: Request): Promise<Response> {
   const url = new URL(request.url);
 
   if (url.searchParams.has("sitemap")) {
-    try {
-      return new Response(await buildSitemap(), {
-        headers: { "Content-Type": "application/xml; charset=utf-8", ...cacheHeaders(3600) },
-      });
-    } catch (err) {
-      // A 5xx makes crawlers come back later instead of dropping pages
-      console.error("sitemap", err);
-      return new Response("Sitemap temporarily unavailable", { status: 503, headers: { "Retry-After": "300" } });
-    }
+    // Always a valid sitemap. A partial one (API asleep) is cached briefly so
+    // the next request, once the API has woken up, gets the full list.
+    const { xml, complete } = await buildSitemap();
+    return new Response(xml, {
+      headers: { "Content-Type": "application/xml; charset=utf-8", ...cacheHeaders(complete ? 3600 : 120) },
+    });
   }
 
   const path = url.searchParams.get("path") || "/";
